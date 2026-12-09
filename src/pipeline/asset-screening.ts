@@ -3,14 +3,16 @@ import { readFile } from "node:fs/promises";
 import { inflateSync } from "node:zlib";
 import { fromRoot } from "./utils";
 
-export const ASSET_SCREENING_VERSION = "asset-screen-v4-scanner-fail-open";
+export const ASSET_SCREENING_VERSION = "asset-screen-v7-news-corner-watermark";
 
-const visibleWatermarkPattern = /水印|版权|版权所有|来源|copyright|watermark|IT之家|ithome|36氪|36kr|(?:www\.)?(?:ithome\.com|36kr(?:cdn)?\.com|qbitai\.com|tmtpost\.com)/i;
+export const visibleWatermarkPattern = /I\s*T\s*之\s*家|I\s*T\s*H\s*O\s*M\s*E(?:\s*\.\s*com)?|水印|版权|版权所有|(?:^|\n)\s*来源\s*[:：]|copyright|watermark/i;
 
 export interface AssetScreeningResult {
   status: "passed" | "rejected";
   reasons: string[];
   detectorVersion: string;
+  /** Visible text detected on the image, when a visual scan ran. Empty means scanned with no readable text. */
+  ocrText?: string;
 }
 
 const promotionalPatterns = [
@@ -101,6 +103,32 @@ function collectFinderPoints(pixels: Buffer, width: number, height: number) {
     }
   }
   return points;
+}
+
+// A QR finder is a nested square. Text strokes can match horizontal and
+// vertical run ratios by chance, so require both diagonals at the same center.
+function hasDiagonalFinder(pixels: Buffer, width: number, height: number, point: FinderPoint) {
+  return [1, -1].every((direction) => {
+    const line: number[] = [];
+    let center = -1;
+    const cx = Math.round(point.x);
+    const cy = Math.round(point.y);
+    for (let offset = -Math.max(width, height); offset <= Math.max(width, height); offset++) {
+      const x = cx + offset;
+      const y = cy + direction * offset;
+      if (x < 0 || x >= width || y < 0 || y >= height) continue;
+      if (offset === 0) center = line.length;
+      line.push(pixels[y * width + x]);
+    }
+    return center >= 0 && finderCandidates(lineRuns(Buffer.from(line), 0, 1, line.length))
+      .some((candidate) => Math.abs(candidate.coordinate - center) <= Math.max(2, point.module));
+  });
+}
+
+export function hasQrCodeVisualPattern(pixels: Buffer, width: number, height: number) {
+  const points = collectFinderPoints(pixels, width, height)
+    .filter((point) => hasDiagonalFinder(pixels, width, height, point));
+  return hasFinderTriangle(clusterFinderPoints(points));
 }
 
 function clusterFinderPoints(points: FinderPoint[]) {
@@ -378,16 +406,21 @@ export async function screenAssetFile(input: {
   url?: string;
   watermarkHint?: string;
   signal?: AbortSignal;
+  strictWatermark?: boolean;
 }): Promise<AssetScreeningResult> {
   const metadataResult = screenAssetMetadata(input);
   if (metadataResult.status === "rejected") return metadataResult;
+  const unavailable = (reasons: string[]) => input.strictWatermark ? rejected([...reasons, "strict_visual_screen_required"]) : passedWithDegradedScreen(reasons);
   const normalizedType = input.contentType.split(";", 1)[0].toLowerCase();
   const bytes = await readFile(input.filePath);
   if (normalizedType === "image/svg+xml" || normalizedType === "image/svg") {
     const vectorText = bytes.toString("utf8");
+    if (visibleWatermarkPattern.test(vectorText)) return rejected(["watermark_text_detected"]);
+    if (input.strictWatermark) return rejected(["watermark_scan_unavailable", "strict_visual_screen_required"]);
     const vectorResult = screenAssetMetadata({ ...input, title: `${input.title ?? ""} ${vectorText}` });
     return vectorResult.status === "rejected" ? vectorResult : { ...metadataResult, reasons: [...metadataResult.reasons, "vector_visual_screen_passed"] };
   }
+  if (!hasKnownRasterSignature(bytes) && input.strictWatermark) return rejected(["watermark_scan_unavailable", "strict_visual_screen_required"]);
   if (!hasKnownRasterSignature(bytes)) return { ...metadataResult, reasons: [...metadataResult.reasons, "visual_scan_skipped_unknown_payload"] };
   let pixels: Buffer;
   try {
@@ -395,24 +428,23 @@ export async function screenAssetFile(input: {
   } catch {
     pixels = decodePngGrayscale(bytes) ?? Buffer.alloc(0);
     if (pixels.length === 0) {
-      return passedWithDegradedScreen([...metadataResult.reasons, "qr_visual_scan_unavailable", "human_face_scan_unavailable", "watermark_scan_unavailable"]);
+      return unavailable([...metadataResult.reasons, "qr_visual_scan_unavailable", "human_face_scan_unavailable", "watermark_scan_unavailable"]);
     }
   }
-  const finderPoints = clusterFinderPoints(collectFinderPoints(pixels, 256, 256));
-  if (hasFinderTriangle(finderPoints)) return rejected(["qr_code_visual_pattern"]);
+  if (hasQrCodeVisualPattern(pixels, 256, 256)) return rejected(["qr_code_visual_pattern"]);
   let faceScan: { faces: number; largestAreaRatio: number };
   try {
     faceScan = await detectHumanFaces(input.filePath, input.signal);
   } catch {
-    return passedWithDegradedScreen([...metadataResult.reasons, "visual_qr_screen_passed", "human_face_scan_unavailable"]);
+    return unavailable([...metadataResult.reasons, "visual_qr_screen_passed", "human_face_scan_unavailable"]);
   }
   if (faceScan.faces > 0) return rejected(["human_face_detected"]);
   let visibleText: string;
   try {
     visibleText = await detectVisibleText(input.filePath, input.signal);
   } catch {
-    return passedWithDegradedScreen([...metadataResult.reasons, "visual_qr_screen_passed", "human_face_screen_passed", "watermark_scan_unavailable"]);
+    return unavailable([...metadataResult.reasons, "visual_qr_screen_passed", "human_face_screen_passed", "watermark_scan_unavailable"]);
   }
   if (visibleWatermarkPattern.test(visibleText)) return rejected(["watermark_text_detected"]);
-  return { ...metadataResult, reasons: [...metadataResult.reasons, "visual_qr_screen_passed", "human_face_screen_passed", "visible_watermark_screen_passed"] };
+  return { ...metadataResult, reasons: [...metadataResult.reasons, "visual_qr_screen_passed", "human_face_screen_passed", "visible_watermark_screen_passed"], ocrText: visibleText };
 }

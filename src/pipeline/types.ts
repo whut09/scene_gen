@@ -14,6 +14,10 @@ export interface HotItem {
   id: string;
   kind: SourceKind;
   title: string;
+  /** Title captured from the source page before any story-generation edits. */
+  originalTitle?: string;
+  /** Full title text extracted from the source page, including site suffixes. */
+  sourcePageTitle?: string;
   url: string;
   source: string;
   summary: string;
@@ -30,6 +34,12 @@ export interface HotItem {
 }
 
 export interface ProjectAsset {
+  width?: number;
+  height?: number;
+  /** Reviewed explanation of the actual image, used to align picture and narration. */
+  description?: string;
+  /** OCR text from the actual image; empty string means scanned but no readable content. */
+  ocrText?: string;
   id: string;
   kind: "image" | "video";
   role: "hero" | "evidence" | "demo";

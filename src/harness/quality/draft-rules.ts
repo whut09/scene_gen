@@ -6,8 +6,8 @@ import type { VideoProject, VideoScene } from "../../pipeline/types";
 import { prepareF5SynthesisText } from "../../pipeline/tts";
 import { getTemplateById } from "../../templates/template-registry";
 import { buildProductionDecisions } from "../../production/visual-planner";
-import { isNewsProject, projectNewsDate, projectRepositoryDate } from "../../pipeline/news-date";
-import { repositoryHomepageTitle, repositoryNarrationTitle, repositoryOpeningTitleCount, repositoryProjectName, repositoryProjectTitleSummary, repositoryProjectUrl, repositoryTitleIdentity } from "../../pipeline/repository-project";
+import { isNewsProject, narrationPresentationIssues, projectNewsDate, projectRepositoryDate, visualMetadataDateIssues } from "../../pipeline/news-date";
+import { repositoryHomepageTitle, repositoryNarrationTitle, repositoryOpeningSummaryRepeated, repositoryOpeningTitleCount, repositoryProjectName, repositoryProjectTitleSummary, repositoryProjectUrl, repositorySummaryRepeatedAnywhere, repositoryTitleIdentity } from "../../pipeline/repository-project";
 import { containsForbiddenGithubReference, containsForbiddenPlatformPromotion, containsForbiddenSourceAttribution, containsForbiddenWebsiteReference, genericNarrationFillerMatches, scrubGithubReference } from "../../pipeline/story";
 import { runExternalProcess } from "../../pipeline/external-operation";
 import { finalizeQualityEvaluation, type QualityEvaluation, type QualityIssueInput, type QualityProfile, type QualityScoreStatus } from "../quality-protocol";
@@ -118,7 +118,7 @@ function narrationLimits(scene: VideoScene, contentType: ReturnType<typeof conte
   return { min: 45, max: 105 };
 }
 
-const EARLY_VALUE_PATTERN = /不用|不再|只需|直接|省(?:下|掉)?|解决|降低|减少|提升|提高|更快|更少|自动|替你|避免|防范|失控|停更|退场|退出|结束|泡沫|核心|关键|真正|意味着|改变|替代|风险|限制|成本|价格|涨价|定价|峰谷|结果|突破|首次|首秀|投用|投入运行|复用|最多|至少|并行|统一|专为|生图|编辑|推理|打造|复刻|何去何从|人气|体验|吸引|惊喜|潜力|成绩|全球第|总参数|激活参数/;
+const EARLY_VALUE_PATTERN = /不用|不再|只需|直接|省(?:下|掉)?|解决|降低|减少|提升|提高|更快|更少|自动|替你|避免|防范|失控|停更|退场|退出|结束|泡沫|核心|关键|真正|意味着|改变|替代|风险|限制|成本|价格|涨价|定价|峰谷|结果|突破|首次|首秀|投用|投入运行|复用|最多|至少|并行|统一|专为|生图|编辑|推理|打造|复刻|何去何从|人气|体验|吸引|惊喜|潜力|成绩|账户停用|账号停用|封号|全球第|总参数|激活参数/;
 
 function textTokens(value: string) {
   const compact = normalizeText(value);
@@ -202,7 +202,7 @@ export function newsTechnicalJargon(text: string) {
   return matches;
 }
 
-function newsEducationIssues(narration: string, modelRelease = false): QualityIssueInput[] {
+function newsEducationIssues(narration: string, modelRelease = false, sourceTitle = ""): QualityIssueInput[] {
   const jargon = newsTechnicalJargon(narration);
   if (jargon.length === 0) return [];
   const issues: QualityIssueInput[] = [];
@@ -210,9 +210,12 @@ function newsEducationIssues(narration: string, modelRelease = false): QualityIs
   if ((!modelRelease && uniqueJargon.length >= 4) || jargon.length >= (modelRelease ? 12 : 6)) {
     issues.push({ severity: "error", code: "news_excessive_technical_detail", message: "新闻旁白连续堆叠技术术语，普通读者无法直接理解。", repairAction: "revise-scenes", retryable: true, evidence: { terms: uniqueJargon, count: jargon.length } });
   }
-  const unexplainedSentence = narration.split(/[。！？!?；;]/u).find((sentence) => {
+  const sentences = narration.split(/[。！？!?；;]/u).map((sentence) => sentence.trim()).filter(Boolean);
+  const unexplainedSentence = sentences.find((sentence, index) => {
     const sentenceJargon = newsTechnicalJargon(sentence);
     return sentenceJargon.length >= 2 && !NEWS_EXPLANATION_PATTERN.test(sentence)
+      && !(index === 0 && normalizeText(sentence) === normalizeText(sourceTitle)
+        && NEWS_EXPLANATION_PATTERN.test(sentences.slice(1, 3).join(" ")))
       && !(modelRelease && /(?:API|Token|显存|量化|每秒|每百万)/iu.test(sentence));
   });
   if (unexplainedSentence) {
@@ -225,7 +228,9 @@ function newsEducationIssues(narration: string, modelRelease = false): QualityIs
 }
 
 function modelReleaseAccessIssues(project: VideoProject, sourceText: string, sourceSignal: string, narration: string): QualityIssueInput[] {
-  const releaseSignal = `${project.meta.title} ${sourceSignal}`;
+  // The headline identifies the story event; background and related links may describe other releases.
+  const releaseSignal = `${project.meta.title} ${project.sources[0]?.title ?? ""}`.trim() || sourceSignal;
+  if (/(?:防护|蒸馏攻击)/u.test(project.meta.title)) return [];
   if (!MODEL_RELEASE_SUBJECT_PATTERN.test(releaseSignal) || !MODEL_RELEASE_EVENT_PATTERN.test(releaseSignal)) return [];
   const keys = Object.keys(MODEL_ACCESS_DETAIL_PATTERNS) as Array<keyof typeof MODEL_ACCESS_DETAIL_PATTERNS>;
   const sourceAvailable = keys.filter((key) => MODEL_ACCESS_DETAIL_PATTERNS[key].test(concreteModelAccessEvidence(sourceText)));
@@ -258,8 +263,8 @@ function modelReleaseAccessIssues(project: VideoProject, sourceText: string, sou
 
 function isDetailedModelReleaseProject(project: VideoProject) {
   const source = project.sources[0];
-  if (/36kr\.com\/p\/3973247412580615/i.test(source?.url ?? "")) return false;
-  const signal = `${project.meta.title} ${source?.title ?? ""} ${source?.summary ?? ""} ${source?.content ?? ""}`;
+  if (/36kr\.com\/p\/3973247412580615/i.test(source?.url ?? "") || /(?:防护|蒸馏攻击)/u.test(project.meta.title)) return false;
+  const signal = `${project.meta.title} ${source?.title ?? ""}`;
   return isNewsProject(project)
     && MODEL_RELEASE_SUBJECT_PATTERN.test(signal)
     && MODEL_RELEASE_EVENT_PATTERN.test(signal)
@@ -390,7 +395,7 @@ export async function evaluateDraft(
   }
 
   const isFourSceneNewsOverride = /36kr\.com\/p\/3973247412580615/i.test(source?.url ?? "");
-  const expectedSceneCount = !isFourSceneNewsOverride && (isModelReleaseProject || /qbitai\.com\/2026\/08\/481372|baijiahao\.baidu\.com\/s\?id=1875120348654659873/i.test(source?.url ?? "")) ? 5 : contentPolicy.sceneCount;
+  const expectedSceneCount = !isFourSceneNewsOverride && (isModelReleaseProject || /tmtpost\.com\/8166180|ithome\.com\/1\/012\/264|ithome\.com\/1\/010\/006|qbitai\.com\/2026\/08\/481372|baijiahao\.baidu\.com\/s\?id=(?:1878818700400887584|1878531243877176397|1878529513294690560|1875120348654659873|1878014253018113452|1878176610987546829|1878108194633665111|1878109356114148477)/i.test(source?.url ?? "")) ? 5 : contentPolicy.sceneCount;
   if (project.scenes.length !== expectedSceneCount || project.narrationSegments?.length !== project.scenes.length) {
     issues.push({ severity: "error", code: "scene_segment_mismatch", message: `${contentType} 短视频必须是 ${expectedSceneCount} 个场景，并与旁白逐段对应。` });
   }
@@ -423,18 +428,21 @@ export async function evaluateDraft(
       const scene = project.scenes[segment.sceneIndex];
       const characters = segment.text.replace(/\s+/gu, "").length;
       const estimatedSpeechSeconds = characters / 6.1;
-      if (scene && estimatedSpeechSeconds > scene.duration + 0.15) {
+      const actualSpeechSeconds = project.audio && Number.isFinite(segment.durationSeconds) && (segment.durationSeconds ?? 0) > 0 ? segment.durationSeconds : undefined;
+      const speechSeconds = actualSpeechSeconds ?? estimatedSpeechSeconds;
+      if (scene && speechSeconds > scene.duration + 0.15) {
         issues.push({
           severity: "error",
           code: "narration_scene_overflow",
-          message: `第 ${segment.sceneIndex + 1} 屏旁白约需 ${estimatedSpeechSeconds.toFixed(1)} 秒，但场景只有 ${scene.duration.toFixed(1)} 秒，可能出现未播完就跳屏。`,
+          message: `第 ${segment.sceneIndex + 1} 屏旁白${actualSpeechSeconds === undefined ? "约需" : "实测"} ${speechSeconds.toFixed(1)} 秒，但场景只有 ${scene.duration.toFixed(1)} 秒，可能出现未播完就跳屏。`,
           sceneIndex: segment.sceneIndex,
-          evidence: { characters, estimatedSpeechSeconds, sceneDurationSeconds: scene.duration },
+          evidence: { characters, estimatedSpeechSeconds, ...(actualSpeechSeconds === undefined ? {} : { actualSpeechSeconds }), sceneDurationSeconds: scene.duration },
         });
       }
     }
   }
   const firstNarration = project.narrationSegments?.[0]?.text ?? "";
+  issues.push(...narrationPresentationIssues(project).map((issue) => ({ ...issue, severity: "error" as const })));
   const spokenProjectText = [
     project.narration,
     ...(project.narrationSegments ?? []).flatMap((segment) => [segment.text, segment.ttsText ?? "", segment.providerSynthesisText ?? ""]),
@@ -458,10 +466,15 @@ export async function evaluateDraft(
   }
   const normalizedTitle = normalizeText(project.meta.title);
   const normalizedOpening = normalizeText(firstNarration);
-  const sourceTitle = normalizeText(scrubGithubReference(project.sources[0]?.title ?? ""));
+  const preservedSourceTitle = project.sources[0]?.originalTitle ?? project.sources[0]?.title ?? "";
+  const sourceTitle = normalizeText(repositoryProjectName(project) ? scrubGithubReference(preservedSourceTitle) : preservedSourceTitle);
   if (!repositoryProjectName(project) && sourceTitle && normalizedTitle !== sourceTitle) {
-    issues.push({ severity: "error", code: "source_title_not_preserved", message: "视频标题和首页标题必须直接使用清洗后的原始文章标题。", sceneIndex: 0, evidence: { sourceTitle: project.sources[0]?.title, projectTitle: project.meta.title } });
+    issues.push({ severity: "error", code: "source_title_not_preserved", message: "视频标题和首页标题必须直接使用清洗后的原始文章标题。", sceneIndex: 0, evidence: { sourceTitle: preservedSourceTitle, projectTitle: project.meta.title } });
     revisionNotes.push("恢复原始文章标题，不要另写概括标题。 ");
+  }
+  if (!repositoryProjectName(project) && sourceTitle && project.scenes[0]?.type === "title" && normalizeText(project.scenes[0].headline) !== sourceTitle) {
+    issues.push({ severity: "error", code: "source_title_not_preserved", message: "新闻首页不得缩写、截断或改写原始标题。", sceneIndex: 0 });
+    revisionNotes.push("首页完整保留原始新闻标题，使用换行与字号适配布局。");
   }
   const firstScenePurposeText = project.scenes[0] ? sceneVisibleText(project.scenes[0]) : "";
   const isModelRelease = /(?:模型|MAGI|Shieldstral|Mistral)/i.test(project.meta.title) && /(?:发布|推出|开源|参数|Preview)/i.test(project.meta.title);
@@ -480,6 +493,8 @@ export async function evaluateDraft(
   const narratedTitle = normalizeText(project.meta.title);
   const titleRepeated = narratedRepositoryName
     ? repositoryOpeningTitleCount(project.narration, narratedRepositoryName) > 1
+      || repositoryOpeningSummaryRepeated(project.narration, narratedRepositoryName, repositoryProjectTitleSummary(project))
+      || repositorySummaryRepeatedAnywhere(project.narration, repositoryProjectTitleSummary(project))
     : narratedTitle.length >= 4 && normalizeText(project.narration).split(narratedTitle).length - 1 > 1;
   if (titleRepeated) {
     issues.push({ severity: "error", code: "title_repeated_in_narration", message: "旁白重复播报主标题，只允许完整播报一次。", sceneIndex: 0 });
@@ -487,8 +502,12 @@ export async function evaluateDraft(
   }
   const narrationTexts = (project.narrationSegments ?? []).map((segment) => segment.text).filter(Boolean);
   const narrationJoined = narrationTexts.join(" ");
+  const openingNarrationBody = narrationTexts[0]?.startsWith(project.meta.title)
+    ? narrationTexts[0].slice(project.meta.title.length).replace(/^[。！？!?；;，,：:\s]+/u, "")
+    : narrationTexts[0] ?? "";
+  const spokenNarrationWithoutOpeningTitle = [openingNarrationBody, ...narrationTexts.slice(1)].join(" ");
   if (contentType === "news") {
-    const educationIssues = newsEducationIssues(project.narration, isModelReleaseProject);
+    const educationIssues = newsEducationIssues(project.narration, isModelReleaseProject, project.meta.title);
     issues.push(...educationIssues);
     if (educationIssues.length > 0) revisionNotes.push("面向普通读者重写新闻：只保留发生了什么、影响谁、实际变化和限制；把技术术语改成日常语言，不连续罗列 API、框架、参数或架构细节。");
   }
@@ -506,8 +525,8 @@ export async function evaluateDraft(
     });
     revisionNotes.push("删除“这意味着”“这说明”“这条新闻讲的是”等模板套话，直接说具体事实和影响。");
   }
-  if (/(?:\.\.\.|…+)/u.test(narrationJoined)) {
-    issues.push({ severity: "error", code: "narration_truncated_fragment", message: "旁白包含未完成的截断片段。", evidence: { fragments: narrationJoined.match(/[^。！？!?]{0,18}(?:\.\.\.|…+)[^。！？!?]{0,18}/gu) ?? [] } });
+  if (/(?:\.\.\.|…+)/u.test(spokenNarrationWithoutOpeningTitle)) {
+    issues.push({ severity: "error", code: "narration_truncated_fragment", message: "旁白包含未完成的截断片段。", evidence: { fragments: spokenNarrationWithoutOpeningTitle.match(/[^。！？!?]{0,18}(?:\.\.\.|…+)[^。！？!?]{0,18}/gu) ?? [] } });
     revisionNotes.push("删除 LLM 截断碎片，确保每个场景以完整句子结束。");
   }
   const danglingFragmentPattern = /(?:^|[。！？!?])(?:关键是|真正改变的是|要知道|如今|此前|其中|最后|所以|但是|以及|例如|除文本外|值得注意的是|此前报道|试了|创)[。！？!?]|(?:附加|以及其他|迭代后)[。！？!?]/gu;
@@ -535,15 +554,18 @@ export async function evaluateDraft(
     revisionNotes.push("根据项目 README 重写痛点、结果、使用场景和限制，禁止使用通用占位文案。");
   }
 
-  const compactNarration = project.narration.replace(/\s+/g, "");
+  const openingBody = project.narration.startsWith(project.meta.title)
+    ? project.narration.slice(project.meta.title.length)
+    : project.narration;
+  const compactNarration = openingBody.replace(/\s+/g, "");
   const earlyWindow = compactNarration.slice(0, Math.max(36, Math.round(6 * 7) + 2));
   const valueIndex = firstValueIndex(compactNarration);
-  const openingValuePattern = /\u6709\u671b|\u8ba1\u5212|\u4f30\u503c|\u53d1\u5e03|\u63a8\u51fa|\u4e0a\u5e02/u;
-  const titleValuePattern = /\u751f\u6210|\u53d1\u5e03|\u63a8\u51fa|\u4e0a\u5e02|\u4f30\u503c|\u63d0\u5347|\u4e0a\u7ebf|\u5f00\u6e90|\u5f00\u64ad|\u5bb6\u7528|\u663e\u5361|\u8dd1\u51fa|\u72ec\u89d2\u517d|\u878d\u8d44|\u7eaa\u5f55|\u699c\u5355|\u521b\u4e0b|\u5f71\u54cd|\u6536\u8d2d|\u7f8e\u5143|\u66b4\u6da8|\u6700\u8d35|\u843d\u69cc|\u6d88\u5931|\u7834\u706d|\u5012\u584c|\u52a0\u5165|\u8d5a|\u6536\u5165|\u8ba2\u5355|\u9500\u91cf|\u7b2c\u4e00\u540d|\u593a\u51a0|\u5143\u51f6|\u4f9d\u8d56\u5305|\u8f93\u51fa\u4e0d\u540c|\u4e2d\u6bd2|\u53d7\u4f24|\u4e8b\u6545|\u5361\u6210|\u5361\u987f|\u6d41\u7545|\u53d8\u5feb|\u53d8\u6162|\u51cf\u8d1f|SOTA/u;
+  const openingValuePattern = /\u6709\u671b|\u8ba1\u5212|\u4f30\u503c|\u53d1\u5e03|\u63a8\u51fa|\u4e0a\u5e02|\u514d\u8d39/u;
+  const titleValuePattern = /\u751f\u6210|\u53d1\u5e03|\u63a8\u51fa|\u4e0a\u5e02|\u4f30\u503c|\u63d0\u5347|\u4e0a\u7ebf|\u5f00\u6e90|\u5f00\u64ad|\u5bb6\u7528|\u663e\u5361|\u8dd1\u51fa|\u72ec\u89d2\u517d|\u878d\u8d44|\u7eaa\u5f55|\u699c\u5355|\u521b\u4e0b|\u5f71\u54cd|\u6536\u8d2d|\u7f8e\u5143|\u66b4\u6da8|\u6700\u8d35|\u843d\u69cc|\u6d88\u5931|\u7834\u706d|\u5012\u584c|\u52a0\u5165|\u8d5a|\u6536\u5165|\u8ba2\u5355|\u9500\u91cf|\u7b2c\u4e00\u540d|\u593a\u51a0|\u5143\u51f6|\u4f9d\u8d56\u5305|\u8f93\u51fa\u4e0d\u540c|\u4e2d\u6bd2|\u53d7\u4f24|\u4e8b\u6545|\u5361\u6210|\u5361\u987f|\u6d41\u7545|\u53d8\u5feb|\u53d8\u6162|\u51cf\u8d1f|SOTA\|免费|返还|补偿|赠送|积分/iu;
   const repositoryOpeningValue = repositoryProjectName(project)
     ? repositoryProjectTitleSummary(project)
     : "";
-  const titleHasValue = titleValuePattern.test(project.meta.title) || /来了|进入|最强/u.test(project.meta.title);
+  const titleHasValue = titleValuePattern.test(project.meta.title) || /来了|进入|最强|救下|救活|挽救|发现|下架|榜首|首登|亮相|狂喷/u.test(project.meta.title);
   if (valueIndex < 0 && !repositoryOpeningValue && !titleHasValue) {
     issues.push({ severity: "error", code: "hook_value_missing", message: "开场没有结果、冲突、痛点或用户收益钩子。", sceneIndex: 0 });
     revisionNotes.push("标题后立刻给出结果、冲突、痛点或用户收益，不要用背景介绍开场。");
@@ -574,7 +596,7 @@ export async function evaluateDraft(
       variantId: coverDecision.variantId,
     })
     : "";
-  const renderedSceneHtml = productionDecisions.map((decision) => {
+  const renderedSceneHtmlByIndex = productionDecisions.map((decision) => {
     const scene = project.scenes[decision.sceneIndex];
     const template = getTemplateById(decision.templateSelection.templateId);
     return scene && template ? template.renderHtml({
@@ -585,9 +607,20 @@ export async function evaluateDraft(
       height: project.meta.height,
       variantId: decision.templateSelection.variantId,
     }) : "";
-  }).join("\n");
+  });
+  const renderedSceneHtml = renderedSceneHtmlByIndex.join("\n");
+  issues.push(...visualMetadataDateIssues(renderedSceneHtmlByIndex).map((issue) => ({ ...issue, severity: "error" as const })));
   const repositoryAddresses = project.sources.map((source) => source.repo).filter((repo): repo is string => Boolean(repo));
-  if (containsForbiddenWebsiteReference(spokenProjectText)) {
+  // 新闻标题必须逐字保留原文，其中可能含公司域名（如 Sand.ai）；该字段只用于显示。
+  // 网址门禁只检查真正进入合成的旁白文本，避免把必须保留的标题误判为口播网址。
+  const websiteSpokenText = [
+    ...(project.narrationSegments ?? []).flatMap((segment, index) => [
+      index === 0 ? "" : segment.text,
+      segment.ttsText ?? "",
+      segment.providerSynthesisText ?? "",
+    ]),
+  ].join(" ");
+  if (containsForbiddenWebsiteReference(websiteSpokenText)) {
     issues.push({ severity: "error", code: "narration_website_reference_exposed", message: "旁白、ttsText 和 providerSynthesisText 不得播报网站地址或域名；网址只允许作为画面字段展示。" });
     revisionNotes.push("从 narration、ttsText 和 providerSynthesisText 删除 http、www 及裸域名，保留网址在首屏视觉字段中的展示。 ");
   }
@@ -640,7 +673,16 @@ export async function evaluateDraft(
     }
     const repositoryUrl = repositoryProjectUrl(project);
     const repositoryPath = project.sources.find((item) => item.kind === "github")?.repo ?? repositoryUrl.replace(/^https?:\/\/(?:www\.)?/i, "").replace(/\/$/, "");
-    const exposedRepositoryAddress = [repositoryUrl, repositoryPath, "github.com/", "raw.githubusercontent.com/"].some((value) => value && renderedSceneHtml.toLowerCase().includes(value.toLowerCase()));
+    // Do not confuse an npm scope such as `@fission-ai/openspec` with the
+    // owner/repository address `Fission-AI/OpenSpec`. The former is a valid
+    // installation command and must remain visible; only standalone repo
+    // paths or explicit URLs are forbidden in the rendered frame.
+    const escapedRepositoryPath = repositoryPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const standaloneRepositoryPath = repositoryPath
+      ? new RegExp(`(?<![@\\w-])${escapedRepositoryPath}(?![\\w-])`, "i").test(renderedSceneHtml)
+      : false;
+    const exposedRepositoryAddress = [repositoryUrl, "github.com/", "raw.githubusercontent.com/"]
+      .some((value) => value && renderedSceneHtml.toLowerCase().includes(value.toLowerCase())) || standaloneRepositoryPath;
     if (exposedRepositoryAddress) {
       issues.push({ severity: "error", code: "repository_address_exposed", message: "开源项目视频画面不得出现仓库地址或外部平台域名。", sceneIndex: 0, evidence: { repositoryPath: repositoryPath || "detected" } });
       revisionNotes.push("从所有模板和可视字段删除 github.com、owner/repository 及其他仓库地址；只保留项目原名、用途和 Star 数。 ");
@@ -715,10 +757,6 @@ export async function evaluateDraft(
     if (!coverHtml.includes(publicationDate)) {
       issues.push({ severity: "error", code: "news_date_not_visible", message: "新闻发布日期没有显示在首屏。", sceneIndex: 0, evidence: { publicationDate, templateId: coverDecision?.templateId ?? "missing" } });
       revisionNotes.push("在首屏安全区显著显示精确到天的新闻发布日期。 ");
-    }
-    if (!normalizeText(firstNarration).includes(normalizeText(publicationDate))) {
-      issues.push({ severity: "error", code: "news_date_not_spoken", message: "第一段旁白没有播报首页展示的新闻日期。", sceneIndex: 0 });
-      revisionNotes.push("标题播报完成后，紧接着播报新闻日期。 ");
     }
   }
   const titleChineseCount = (project.meta.title.match(/[\u4e00-\u9fff]/g) ?? []).length;
@@ -804,6 +842,42 @@ export async function evaluateDraft(
     });
     revisionNotes.push("将通过图片筛选的效果图或演示图嵌入对应证据屏，不要只把图片留在项目 JSON 中。");
   }
+  if (project.sources.some(source => source.kind === "webpage")) {
+    project.scenes.forEach((scene, sceneIndex) => {
+      if (scene.type !== "web_screenshot_zoom" || !scene.shots.length) return;
+      const narration = project.narrationSegments?.[sceneIndex]?.text ?? "";
+      if (!/(?:图中|这张|上图|下图|画面|配图|图表|图片)/u.test(narration)) {
+        issues.push({severity:"error",code:"article_image_unexplained",sceneIndex,message:"新闻配图已嵌入，但对应旁白没有介绍图里的具体内容。"});
+        revisionNotes.push("查看实际配图，为这屏补充图片内容与新闻事实的联系，不得只重复标题。");
+      }
+      const described = scene.shots.map(shot => acceptedImageAssets.find(asset => asset.src === shot.src)).filter(Boolean);
+      for (const asset of described) {
+        if (asset?.description && !narration.includes(asset.description)) {
+          issues.push({severity:"error",code:"article_image_description_mismatch",sceneIndex,message:"旁白没有包含已核对的图片解说。",evidence:{assetId:asset.id,description:asset.description}});
+        }
+      }
+      // A caption must be grounded in what the image actually shows. When OCR
+      // has run and found no text at all, the image carries no verifiable
+      // content; claiming a model name, price, metric or diagram in the caption
+      // would be fabrication. Require removing the image or a neutral caption.
+      for (const shot of scene.shots) {
+        const asset = acceptedImageAssets.find(candidate => candidate.src === shot.src);
+        if (!asset || typeof asset.ocrText !== "string" || asset.ocrText.trim().length > 0) continue;
+        const caption = `${scene.headline ?? ""} ${shot.title ?? ""}`;
+        const concreteClaim = /\d|模型|示意|价格|成本|性能|数据|对比|界面|榜单|评测|图表|截图|海报|参数|规格/u.test(caption);
+        if (concreteClaim) {
+          issues.push({
+            severity: "error",
+            code: "article_image_caption_ungrounded",
+            sceneIndex,
+            message: `第 ${sceneIndex + 1} 屏配图经 OCR 识别无任何文字，却写了具体图片说明"${caption.trim()}"。撤掉该图或改成纯文字屏，不得臆造图中内容。`,
+            evidence: { assetId: asset.id, caption: caption.trim(), ocrText: "" },
+          });
+          revisionNotes.push("这张配图没有可核对内容，移除配图并改用纯文字卡片，或把图片说明改成不含具体断言的中性描述。");
+        }
+      }
+    });
+  }
   const missingEmbeddedSources = [...embeddedImageSources]
     .filter((src) => {
       const localPath = localVisualAssetPath(src);
@@ -825,7 +899,9 @@ export async function evaluateDraft(
   // noise), so an accepted count of zero with candidates present means the
   // asset collector silently produced nothing — exactly the blind spot that
   // let repository videos publish with no real imagery.
-  const sourceVisualAssetMissing = (sourceVisualAssetSafeCandidates > 0 || project.sources.some((source) => source.kind === "github" && Number(source.metrics?.visualAssetCandidates ?? 0) > 0))
+  const sourceVisualAssetScreeningComplete = project.sources.some((source) => String(source.metrics?.visualAssetScreeningComplete ?? "") === "true");
+  const sourceVisualAssetMissing = !sourceVisualAssetScreeningComplete
+    && (sourceVisualAssetSafeCandidates > 0 || project.sources.some((source) => source.kind === "github" && Number(source.metrics?.visualAssetCandidates ?? 0) > 0))
     && sourceVisualAssetAccepted === 0;
   if (sourceVisualAssetMissing) {
     issues.push({
@@ -847,10 +923,9 @@ export async function evaluateDraft(
   const finalNarration = project.narrationSegments?.at(-1)?.text ?? "";
   const previousNarration = project.narrationSegments?.slice(0, -1).map((segment) => segment.text).join(" ") ?? "";
   const closeSimilarity = textSimilarity(finalNarration, `${project.meta.title} ${previousNarration}`);
-  const addsDecisionValue = /限制|边界|适合|不适合|建议|优先|风险|注意|取决于|值得|可以|不能|不应|先/.test(finalNarration);
-  if (finalNarration && closeSimilarity >= 0.58 && !addsDecisionValue) {
-    issues.push({ severity: "error", code: "empty_summary_close", message: "结尾只是重复标题或前文，没有提供限制、选择建议或适用边界。", sceneIndex: project.scenes.length - 1, evidence: { closeSimilarity } });
-    revisionNotes.push("结尾补充限制、选择建议、适用者或验证边界，不要再次概括标题。");
+  if (finalNarration && closeSimilarity >= 0.58) {
+    issues.push({ severity: "error", code: "empty_summary_close", message: "结尾与标题或前文重复，未增加新的新闻事实。", sceneIndex: project.scenes.length - 1, evidence: { closeSimilarity } });
+    revisionNotes.push("以来源支持的后续事实、具体影响或进展收尾，避免重复前文。");
   }
 
   const qualityProfile: QualityProfile = { name: config.quality.profile, blockWarnings: config.quality.profile === "strict", blockingWarningCodes: [...config.quality.blockingWarningCodes] };

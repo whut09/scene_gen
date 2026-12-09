@@ -5,10 +5,10 @@ import { promisify } from "node:util";
 import path from "node:path";
 import type { ProjectAsset } from "./types";
 import { ensureDir, fromRoot } from "./utils";
-import { screenAssetFile, screenAssetMetadata } from "./asset-screening";
+import { screenAssetFile, screenAssetMetadata, visibleWatermarkPattern } from "./asset-screening";
 
 const execFileAsync = promisify(execFile);
-const watermarkPattern = /水印|版权|版权所有|来源|copyright|watermark|logo|二维码|qr.?code|data-?vmark|vmark|IT之家|ithome|36氪|36kr/i;
+const watermarkPattern = /水印|版权|版权所有|来源|copyright|watermark|logo|二维码|qr.?code/i;
 const ignoredImagePattern = /avatar|author|favicon|emoji|badge|shield|icon|logo|qr.?code|二维码|share|赞|评论|收藏/i;
 
 export interface ArticleImageCandidate {
@@ -24,11 +24,15 @@ export interface ArticleImageCollectionAudit {
   unsafeRejectedCount: number;
   /** Positive rejections that came from an unavailable scanner, not from image evidence. */
   degradedScreenCount: number;
+  downloadErrorCount?: number;
+  errors?: Array<{ url: string; message: string }>;
 }
 
 function imageUrlFromElement(element: Element) {
   const values = [
     element.getAttribute("data-src"),
+    element.getAttribute("data-original-src"),
+    element.getAttribute("data-actualsrc"),
     element.getAttribute("data-original"),
     element.getAttribute("data-lazy-src"),
     element.getAttribute("data-url"),
@@ -50,6 +54,21 @@ export function extractArticleImageCandidates(document: Document, pageUrl: strin
   ];
   const candidates = roots.map((element): ArticleImageCandidate | null => {
     const rawUrl = imageUrlFromElement(element);
+    if (!rawUrl || element.closest("header, nav, footer")) return null;
+    if (rawUrl.startsWith("data:image/svg+xml,")) {
+      try {
+        const Parser = document.defaultView?.DOMParser;
+        if (Parser) {
+          const svg = new Parser().parseFromString(decodeURIComponent(rawUrl.slice(rawUrl.indexOf(",") + 1)), "image/svg+xml").documentElement;
+          const viewBox = svg.getAttribute("viewBox")?.trim().split(/\s+/u).map(Number);
+          const width = Number.parseFloat(svg.getAttribute("width") ?? "") || viewBox?.[2] || 0;
+          const height = Number.parseFloat(svg.getAttribute("height") ?? "") || viewBox?.[3] || 0;
+          if (width > 0 && height > 0 && (width < 180 || height < 100)) return null;
+        }
+      } catch {
+        return null;
+      }
+    }
     const alt = [element.getAttribute("alt"), element.getAttribute("title"), element.getAttribute("class")]
       .filter(Boolean).join(" ").trim();
     try {
@@ -80,9 +99,37 @@ export function extractArticleImageCandidates(document: Document, pageUrl: strin
     })
     .filter((candidate): candidate is ArticleImageCandidate => candidate !== null);
   candidates.push(...metaCandidates);
+  // Baijiahao keeps article sections in JSON even when the server DOM has no images.
+  // Restrict extraction to article sections; author and recommendation images are UI.
+  for (const script of document.querySelectorAll("script")) {
+    const state = script.textContent?.match(/window\.jsonData\s*=\s*([\s\S]*?);\s*window\.firstScreenTime/);
+    if (!state) continue;
+    try {
+      const entries = JSON.parse(state[1])?.bsData?.superlanding;
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        if (entry.itemType !== "article" || !Array.isArray(entry.itemData?.sections)) continue;
+        for (const section of entry.itemData.sections) {
+          if (typeof section.data_html === "string") {
+            const root = document.createElement("article");
+            root.innerHTML = section.data_html;
+            const isolated = document.implementation.createHTMLDocument();
+            isolated.body.append(root);
+            candidates.push(...extractArticleImageCandidates(isolated, pageUrl));
+          }
+          if (section.type === "image") {
+            const raw = section.url ?? section.src ?? section.image?.url;
+            if (typeof raw === "string") candidates.push({ alt: section.caption ?? "报道配图", url: new URL(raw, pageUrl).href });
+          }
+        }
+      }
+    } catch {
+      // Malformed state is ignored; DOM and metadata candidates remain available.
+    }
+  }
   const unique = new Map<string, ArticleImageCandidate>();
   for (const candidate of candidates) {
-    if (ignoredImagePattern.test(candidate.alt) || unique.has(candidate.url)) continue;
+    if (ignoredImagePattern.test(candidate.alt) || /(?:^|[\/_.-])(?:userlogo|avatar|favicon)(?:[\/_.-]|$)/i.test(new URL(candidate.url).pathname) || unique.has(candidate.url)) continue;
     unique.set(candidate.url, candidate);
   }
   return [...unique.values()];
@@ -125,7 +172,7 @@ function parseDimensions(bytes: Buffer, contentType: string) {
 
 async function fetchImageBytes(url: string) {
   try {
-    const response = await fetch(url, { headers: { "user-agent": "scene-gen/0.1 article asset collector" } });
+    const response = await fetch(url, { signal: AbortSignal.timeout(20_000), headers: { "user-agent": "scene-gen/0.1 article asset collector" } });
     if (response.ok) return { bytes: Buffer.from(await response.arrayBuffer()), contentType: response.headers.get("content-type") ?? "" };
   } catch {
     // Some Windows environments reject CDN certificates in Node; curl may still work.
@@ -138,27 +185,16 @@ async function fetchImageBytes(url: string) {
   return { bytes: Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(result.stdout), contentType: "" };
 }
 
-async function optionalOcr(filePath: string) {
-  const command = process.env.TESSERACT_CMD || "tesseract";
-  try {
-    const result = await execFileAsync(command, [filePath, "stdout", "-l", process.env.TESSERACT_LANG || "eng+chi_sim", "--psm", "11"], {
-      timeout: 12_000,
-      windowsHide: true,
-      maxBuffer: 100_000,
-    });
-    return result.stdout;
-  } catch {
-    return "";
-  }
-}
-
 export function hasWatermarkSignal(value: string) {
+  // Publisher names in alt text or URL paths are context; inspect image pixels for visible marks.
   return watermarkPattern.test(value);
 }
 
-function candidateSignals(candidate: ArticleImageCandidate) {
+export function candidateSignals(candidate: ArticleImageCandidate) {
   const url = new URL(candidate.url);
-  return `${candidate.alt} ${candidate.watermarkHint ?? ""} ${url.pathname} ${url.search}`;
+  // data-vmark is an opaque DOM marker, not evidence of visible pixels.
+  const hint = (candidate.watermarkHint ?? "").replace(/(?:parent-)?data-vmark=\S*/gi, "");
+  return `${candidate.alt} ${hint} ${url.pathname} ${url.search}`;
 }
 
 export async function collectArticleImages(input: {
@@ -167,8 +203,9 @@ export async function collectArticleImages(input: {
   articleId: string;
   limit?: number;
   audit?: ArticleImageCollectionAudit;
+  candidates?: ArticleImageCandidate[];
 }): Promise<ProjectAsset[]> {
-  const candidates = extractArticleImageCandidates(input.document, input.pageUrl);
+  const candidates = input.candidates ?? extractArticleImageCandidates(input.document, input.pageUrl);
   if (input.audit) input.audit.candidateCount = candidates.length;
   const limit = Math.max(0, input.limit ?? 3);
   if (limit === 0 || candidates.length === 0) return [];
@@ -206,7 +243,7 @@ export async function collectArticleImages(input: {
       const fileName = id + extension(contentType, candidate.url);
       const filePath = path.join(assetDir, fileName);
       await writeFile(filePath, bytes);
-      const screening = await screenAssetFile({ filePath, contentType, alt: candidate.alt, url: candidate.url, watermarkHint: candidate.watermarkHint });
+      const screening = await screenAssetFile({ filePath, contentType, alt: candidate.alt, url: candidate.url, watermarkHint: candidate.watermarkHint, strictWatermark: true });
       if (screening.status === "rejected") {
         await unlink(filePath).catch(() => undefined);
         if (input.audit) {
@@ -218,12 +255,7 @@ export async function collectArticleImages(input: {
       if (screening.reasons.includes("visual_screen_degraded")) {
         if (input.audit) input.audit.degradedScreenCount += 1;
       }
-      const ocrText = await optionalOcr(filePath);
-      if (hasWatermarkSignal(ocrText)) {
-        await unlink(filePath).catch(() => undefined);
-        if (input.audit) input.audit.watermarkRejectedCount += 1;
-        continue;
-      }
+      const { ocrText, ...screeningRecord } = screening;
       assets.push({
         id,
         kind: "image",
@@ -232,12 +264,19 @@ export async function collectArticleImages(input: {
         sourceUrl: candidate.url,
         src: `/generated/article-assets/${input.articleId}/${fileName}`,
         contentType,
+        ...dimensions,
         license: "article-provided; watermark screen passed",
-        screening,
+        ocrText,
+        screening: screeningRecord,
       });
       if (input.audit) input.audit.acceptedCount += 1;
-    } catch {
-      if (input.audit) input.audit.unsafeRejectedCount += 1;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (input.audit) {
+        input.audit.downloadErrorCount = (input.audit.downloadErrorCount ?? 0) + 1;
+        (input.audit.errors ??= []).push({ url: candidate.url, message });
+      }
+      console.warn(`[article-images] ${candidate.url} failed: ${message}`);
       continue;
     }
   }
