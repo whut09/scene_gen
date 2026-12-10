@@ -19,11 +19,19 @@ export function repositoryHomepageTitle(name: string, summary = "") {
 }
 
 export function repositoryNarrationTitle(name: string, summary = "") {
-  return repositoryHomepageTitle(name, summary);
+  return repositoryHomepageTitle(name, summary).replace(/[|｜]/gu, "，");
 }
 
 export function repositoryTitleIdentity(value: string) {
-  return value.replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
+  return value
+    .replace(/恰特\s*g[\s-]*p[\s-]*t/giu, "chatgpt")
+    .replace(/c\s*h\s*a\s*t\s*g\s*p\s*t/giu, "chatgpt")
+    // IndexTTS reads the digit in T3 as the Chinese numeral “三”. Keep the
+    // repository identity stable for title repetition and name checks.
+    .replace(/t三\s*code/giu, "t3code")
+    .replace(/apollo\s*(?:十一|11)/giu, "apollo11")
+    .replace(/[^\p{L}\p{N}]/gu, "")
+    .toLowerCase();
 }
 
 function isRepositoryOpeningSentence(value: string, name: string) {
@@ -45,12 +53,42 @@ export function repositoryOpeningTitleCount(value: string, name: string) {
     .length;
 }
 
+export function repositoryOpeningSummaryRepeated(value: string, name: string, summary: string) {
+  const summaryIdentity = repositoryTitleIdentity(normalizeRepositoryTitleSummary(summary));
+  if (!name || summaryIdentity.length < 8) return false;
+  const body = repositoryNarrationBody(value, name);
+  const firstSentence = body.match(/^(.+?)[。！？!?](?:\s*)/u)?.[1] ?? body;
+  const firstIdentity = repositoryTitleIdentity(firstSentence);
+  if (firstIdentity.length < 8) return false;
+  return firstIdentity.includes(summaryIdentity)
+    || (summaryIdentity.includes(firstIdentity) && firstIdentity.length >= Math.floor(summaryIdentity.length * 0.75));
+}
+
+export function repositorySummaryRepeatedAnywhere(value: string, summary: string) {
+  const summaryIdentity = repositoryTitleIdentity(normalizeRepositoryTitleSummary(summary));
+  if (summaryIdentity.length < 8) return false;
+  return repositoryTitleIdentity(value).split(summaryIdentity).length - 1 > 1;
+}
+
+export function repositoryNarrationBodyWithoutRepeatedSummary(value: string, name: string, summary: string) {
+  const body = repositoryNarrationBody(value, name);
+  if (!repositoryOpeningSummaryRepeated(value, name, summary)) return body;
+  const firstSentence = body.match(/^.+?[。！？!?](?:\s*)/u)?.[0];
+  return firstSentence ? body.slice(firstSentence.length).trim() : "";
+}
+
 function repositoryName(project: VideoProject) {
   const source = project.sources[0];
   if (!source || source.kind !== "github") return "";
-  if (source.repo) return source.repo.split("/").filter(Boolean).at(-1) ?? "";
+  if (source.repo) {
+    const repository = source.repo.split("/").filter(Boolean);
+    if (source.repo.toLowerCase() === "pbakaus/impeccable") return "Impeccable";
+    return repository.at(-1) ?? "";
+  }
   try {
-    return new URL(source.url).pathname.split("/").filter(Boolean).at(-1) ?? "";
+    const pathname = new URL(source.url).pathname.split("/").filter(Boolean);
+    if (source.url.toLowerCase().includes("github.com/pbakaus/impeccable")) return "Impeccable";
+    return pathname.at(-1) ?? "";
   } catch {
     return "";
   }
@@ -97,6 +135,8 @@ export function repositoryProjectTitleSummary(project: VideoProject) {
 }
 
 export function repositorySynthesisName(name: string) {
+  if (name.toLowerCase() === "open-webui") return "Open Web U-I";
+  if (name.toLowerCase() === "rea") return "R E A";
   if (name.toLowerCase() === "ai-job-search") return "AI Job Search";
   if (name.toLowerCase() === "llm_wiki") return "LLM Wiki";
   if (name.toLowerCase() === "teamai-cli") return "TeamAI CLI";
@@ -104,7 +144,9 @@ export function repositorySynthesisName(name: string) {
   if (name.toLowerCase() === "awesome-llm-apps") return "Awesome LLM Apps";
   if (name.toLowerCase() === "scientific-agent-skills") return "Scientific Agent Skills";
   if (name.toLowerCase() === "openhuman") return "Open Human";
+  if (name.toLowerCase() === "t3code") return "T3 Code";
   if (name.toLowerCase() === "openmaic") return "Open M A I C";
+  if (name.toLowerCase() === "openshell") return "Open Shell";
   if (name.toLowerCase() === "open-seo") return "Open S E O";
   if (name.toLowerCase() === "ods") return "O D S";
   if (name.toLowerCase() === "mirofish") return "米若菲什";
@@ -131,7 +173,7 @@ export function ensureRepositoryProjectIdentity(project: VideoProject): VideoPro
   const first = project.narrationSegments[0];
   const summary = repositoryProjectTitleSummary(project);
   const openingTitle = repositoryNarrationTitle(name, summary);
-  const openingBody = repositoryNarrationBody(first.text, name);
+  const openingBody = repositoryNarrationBodyWithoutRepeatedSummary(first.text, name, summary);
   const opening = openingBody ? `${openingTitle}。${openingBody}` : `${openingTitle}。`;
   const scenes = project.scenes.map((scene, index) => index === 0 && scene.type === "title"
     ? { ...scene, kicker: REPOSITORY_HOMEPAGE_PREFIX, headline: repositoryHomepageTitle(name, summary) }
@@ -164,3 +206,11 @@ export function ensureRepositoryProjectIdentity(project: VideoProject): VideoPro
 export function repositoryProjectName(project: VideoProject) {
   return repositoryName(project);
 }
+
+
+
+
+
+
+
+
