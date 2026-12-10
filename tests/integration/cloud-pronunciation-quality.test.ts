@@ -66,7 +66,7 @@ test("cloud pronunciation regression covers cache, repair, verification and quot
   const previous = { ...process.env };
   try {
     const cacheRoot = path.join(root, "cache");
-    Object.assign(process.env, { AZURE_SPEECH_KEY: "mock-key", AZURE_SPEECH_ENDPOINT: server.endpoint, AZURE_TTS_MONTHLY_CHARACTER_BUDGET: "500000", SCENE_GEN_CACHE_DIR: cacheRoot, F5_TTS_PYTHON: "python" });
+    Object.assign(process.env, { AZURE_SPEECH_KEY: "mock-key", AZURE_SPEECH_ENDPOINT: server.endpoint, AZURE_TTS_MONTHLY_CHARACTER_BUDGET: "500000", SCENE_GEN_CACHE_DIR: cacheRoot, F5_TTS_PYTHON: "python", SCENE_GEN_PROFILE: "default" });
     const runtimeConfig = config(cacheRoot, server.endpoint);
     const project = createCloudPronunciationProject();
     const plans = await Promise.all(cloudPronunciationNarration.map((displayText) => compilePronunciationPlan({ displayText, domain: "software" }).then((result) => result.plan)));
