@@ -22,7 +22,7 @@ concurrency:
 jobs:
   test:
     name: Ubuntu / Node 22
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -65,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-24.04, windows-latest]
         node: [20, 22]
     steps:
       - uses: actions/checkout@v7
